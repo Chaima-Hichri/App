@@ -255,8 +255,9 @@ function ClassDetailContent() {
           </div>
           <div className="flex flex-col justify-end gap-3">
             <p className="text-[11px] leading-relaxed text-[#6b7280]">
-              Un mot de passe aléatoire est généré pour chaque compte étudiant créé. Il vous sera
-              affiché une seule fois après l&apos;import.
+              Un mot de passe aléatoire est généré pour chaque compte créé et envoyé par email à
+              l&apos;étudiant avec ses identifiants de connexion. Les mots de passe restent affichés
+              ci-dessous une seule fois, en secours.
             </p>
             <button
               type="button"
@@ -281,6 +282,12 @@ function ClassDetailContent() {
               {importResult.created} compte(s) créé(s), {importResult.attached} rattaché(s),{" "}
               {importResult.skipped} ignoré(s).
             </p>
+            {importResult.created > 0 && (
+              <p className="mt-0.5 text-xs">
+                {importResult.emailsSent}/{importResult.created} email(s) d&apos;identifiants
+                envoyé(s).
+              </p>
+            )}
             {importResult.results.filter((item) => item.status === "created" && item.password).length > 0 && (
               <div className="mt-2">
                 <p className="text-xs font-semibold">
@@ -296,6 +303,16 @@ function ClassDetailContent() {
                       >
                         <span className="truncate">{item.email}</span>
                         <span className="flex shrink-0 items-center gap-2">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              item.emailSent
+                                ? "bg-emerald-100 text-emerald-700"
+                                : "bg-amber-100 text-amber-700"
+                            }`}
+                            title={item.emailError ?? undefined}
+                          >
+                            {item.emailSent ? "Email envoyé" : "Email non envoyé"}
+                          </span>
                           <code className="rounded bg-white px-1.5 py-0.5">{item.password}</code>
                           <button
                             type="button"

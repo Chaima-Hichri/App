@@ -1133,11 +1133,14 @@ export async function createExercise(input: CreateExerciseInput): Promise<void> 
 export interface ImportStudentsResult {
   created: number;
   attached: number;
+  emailsSent: number;
   skipped: number;
   results: Array<{
     email: string;
     status: "created" | "attached" | "skipped";
     password?: string;
+    emailSent?: boolean;
+    emailError?: string;
     reason?: string;
   }>;
 }
@@ -1149,7 +1152,11 @@ export async function importStudentsFromCsv(input: {
   const sb = getSupabaseBrowserClient();
   if (!sb) throw new Error("Supabase n'est pas configuré.");
   const { data, error } = await sb.functions.invoke("create-students", {
-    body: { class_id: input.classId, emails: input.emails },
+    body: {
+      class_id: input.classId,
+      emails: input.emails,
+      app_url: typeof window !== "undefined" ? window.location.origin : undefined,
+    },
   });
   if (error) {
     throw new Error(
