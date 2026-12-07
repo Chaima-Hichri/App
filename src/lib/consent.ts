@@ -4,6 +4,7 @@ export interface ExamConsent {
   rulesAccepted: boolean;
   cameraConsent: boolean;
   cameraStatus: CameraPermissionStatus;
+  alternativeProcedure?: boolean;
   acceptedAt: string;
 }
 

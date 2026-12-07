@@ -1,0 +1,15 @@
+node_modules
+.next
+out
+dist
+.git
+.gitignore
+.env
+.env.local
+.env.*.local
+npm-debug.log*
+.DS_Store
+*.tsbuildinfo
+.idea
+.vercel
+README.md

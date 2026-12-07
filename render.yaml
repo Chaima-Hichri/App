@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: app-esprit-integrity
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /
+    envVars:
+      - key: NEXT_PUBLIC_SUPABASE_URL
+        sync: false
+      - key: NEXT_PUBLIC_SUPABASE_ANON_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: SANDBOX_URL
+        sync: false
+      - key: SANDBOX_TOKEN
+        sync: false
