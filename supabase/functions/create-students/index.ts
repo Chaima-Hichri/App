@@ -65,6 +65,20 @@ function buildCredentialsHtml(input: {
   className: string;
   appUrl: string;
 }): string {
+  const raw: Record<string, unknown> = {
+    fullName: input.fullName,
+    email: input.email,
+    password: input.password,
+    className: input.className,
+    appUrl: input.appUrl,
+  };
+  const invalid = Object.entries(raw)
+    .filter(([, value]) => typeof value !== "string" || value === "")
+    .map(([key, value]) => `${key}=${JSON.stringify(value)}`);
+  if (invalid.length > 0) {
+    throw new Error(`Champs email invalides: ${invalid.join(", ")}`);
+  }
+
   const fullName = escapeHtml(input.fullName);
   const email = escapeHtml(input.email);
   const password = escapeHtml(input.password);
@@ -170,7 +184,8 @@ function buildCredentialsText(input: {
 }
 
 async function sendCredentialsEmail(input: {
-  apiToken: string | null;
+  apiKeyPublic: string | null;
+  apiKeySecret: string | null;
   fromEmail: string;
   fromName: string;
   toEmail: string;
@@ -179,34 +194,50 @@ async function sendCredentialsEmail(input: {
   className: string;
   appUrl: string;
 }): Promise<{ sent: boolean; error?: string }> {
-  if (!input.apiToken) {
-    return { sent: false, error: "Mailtrap non configuré (MAILTRAP_API_TOKEN)." };
+  if (!input.apiKeyPublic || !input.apiKeySecret) {
+    return { sent: false, error: "Mailjet non configuré (MAILJET_API_KEY / MAILJET_SECRET_KEY)." };
   }
 
-  const html = buildCredentialsHtml(input);
-  const text = buildCredentialsText(input);
+  const credentials = {
+    fullName: input.fullName,
+    email: input.toEmail,
+    password: input.password,
+    className: input.className,
+    appUrl: input.appUrl,
+  };
+  const html = buildCredentialsHtml(credentials);
+  const text = buildCredentialsText(credentials);
 
   try {
-    const response = await fetch("https://send.api.mailtrap.io/api/send", {
+    const response = await fetch("https://api.mailjet.com/v3.1/send", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${input.apiToken}`,
+        Authorization: `Basic ${btoa(`${input.apiKeyPublic}:${input.apiKeySecret}`)}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        from: { email: input.fromEmail, name: input.fromName },
-        to: [{ email: input.toEmail, name: input.fullName }],
-        reply_to: { email: input.fromEmail, name: input.fromName },
-        subject: "Vos identifiants ESPRIT Intégrité",
-        html,
-        text,
-        category: "student_credentials",
+        Messages: [
+          {
+            From: { Email: input.fromEmail, Name: input.fromName },
+            To: [{ Email: input.toEmail, Name: input.fullName }],
+            ReplyTo: { Email: input.fromEmail, Name: input.fromName },
+            Subject: "Vos identifiants ESPRIT Intégrité",
+            HTMLPart: html,
+            TextPart: text,
+          },
+        ],
       }),
     });
 
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
-      return { sent: false, error: `Mailtrap ${response.status}: ${detail.slice(0, 200)}` };
+      return { sent: false, error: `Mailjet ${response.status}: ${detail.slice(0, 200)}` };
+    }
+
+    const payload = await response.json().catch(() => null);
+    const status = payload?.Messages?.[0]?.Status;
+    if (status && status !== "success") {
+      return { sent: false, error: `Mailjet: ${status}` };
     }
 
     return { sent: true };
@@ -248,9 +279,12 @@ Deno.serve(async (req) => {
       return json({ error: "Missing Supabase environment variables" }, 500);
     }
 
-    const mailtrapToken = Deno.env.get("MAILTRAP_API_TOKEN") ?? null;
-    const fromEmail = Deno.env.get("MAILTRAP_FROM_EMAIL") ?? DEFAULT_FROM_EMAIL;
-    const fromName = Deno.env.get("MAILTRAP_FROM_NAME") ?? DEFAULT_FROM_NAME;
+    const mailjetPublicKey =
+      Deno.env.get("MAILJET_API_KEY") ?? Deno.env.get("MJ_APIKEY_PUBLIC") ?? null;
+    const mailjetSecretKey =
+      Deno.env.get("MAILJET_SECRET_KEY") ?? Deno.env.get("MJ_APIKEY_SECRET") ?? null;
+    const fromEmail = Deno.env.get("MAILJET_FROM_EMAIL") ?? DEFAULT_FROM_EMAIL;
+    const fromName = Deno.env.get("MAILJET_FROM_NAME") ?? DEFAULT_FROM_NAME;
 
     const authHeader = req.headers.get("Authorization") ?? "";
     const admin = createClient(supabaseUrl, serviceKey);
@@ -335,7 +369,8 @@ Deno.serve(async (req) => {
             } else {
               password = newPassword;
               const outcome = await sendCredentialsEmail({
-                apiToken: mailtrapToken,
+                apiKeyPublic: mailjetPublicKey,
+                apiKeySecret: mailjetSecretKey,
                 fromEmail,
                 fromName,
                 toEmail: email,
@@ -390,7 +425,8 @@ Deno.serve(async (req) => {
         if (profileError) throw profileError;
 
         const emailOutcome = await sendCredentialsEmail({
-          apiToken: mailtrapToken,
+          apiKeyPublic: mailjetPublicKey,
+          apiKeySecret: mailjetSecretKey,
           fromEmail,
           fromName,
           toEmail: email,
