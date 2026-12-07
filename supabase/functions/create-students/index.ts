@@ -218,13 +218,19 @@ async function sendCredentialsEmail(input: {
 async function findUserByEmail(
   admin: ReturnType<typeof createClient>,
   email: string,
-): Promise<{ id: string; email?: string } | null> {
+): Promise<{ id: string; email?: string; user_metadata?: Record<string, unknown> } | null> {
   for (let page = 1; page <= 50; page += 1) {
     const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 200 });
     if (error) throw error;
     const users = data?.users ?? [];
     const found = users.find((user) => user.email?.toLowerCase() === email);
-    if (found) return { id: found.id, email: found.email ?? undefined };
+    if (found) {
+      return {
+        id: found.id,
+        email: found.email ?? undefined,
+        user_metadata: (found.user_metadata ?? {}) as Record<string, unknown>,
+      };
+    }
     if (users.length < 200) return null;
   }
   return null;
@@ -299,13 +305,68 @@ Deno.serve(async (req) => {
       try {
         const existing = await findUserByEmail(admin, email);
         if (existing) {
+          const existingMeta = existing.user_metadata ?? {};
+          const { data: existingProfile } = await admin
+            .from("profiles")
+            .select("role, full_name")
+            .eq("id", existing.id)
+            .maybeSingle();
+          const isTeacher =
+            existingProfile?.role === "teacher" || existingMeta.role === "teacher";
+          const alreadySent = existingMeta.credentials_sent === true;
+
+          let password: string | undefined;
+          let emailSent: boolean | undefined;
+          let emailError: string | undefined;
+
+          // Compte existant mais jamais onboardé (aucun identifiant envoyé) :
+          // on régénère un mot de passe et on envoie les accès.
+          if (!isTeacher && !alreadySent) {
+            const newPassword = generatePassword();
+            const fullName =
+              String(existingMeta.full_name ?? existingProfile?.full_name ?? "") ||
+              nameFromEmail(email);
+            const { error: resetError } = await admin.auth.admin.updateUserById(existing.id, {
+              password: newPassword,
+              user_metadata: { ...existingMeta, role: "student", full_name: fullName },
+            });
+            if (resetError) {
+              emailError = resetError.message;
+            } else {
+              password = newPassword;
+              const outcome = await sendCredentialsEmail({
+                apiToken: mailtrapToken,
+                fromEmail,
+                fromName,
+                toEmail: email,
+                fullName,
+                password: newPassword,
+                className: classRoom.name ?? "votre classe",
+                appUrl: loginBaseUrl,
+              });
+              emailSent = outcome.sent;
+              emailError = outcome.error;
+              if (outcome.sent) {
+                emailsSent += 1;
+                await admin.auth.admin.updateUserById(existing.id, {
+                  user_metadata: {
+                    ...existingMeta,
+                    role: "student",
+                    full_name: fullName,
+                    credentials_sent: true,
+                  },
+                });
+              }
+            }
+          }
+
           const { error: updateError } = await admin
             .from("profiles")
             .update({ class_id: classId })
             .eq("id", existing.id);
           if (updateError) throw updateError;
           attached += 1;
-          results.push({ email, status: "attached" });
+          results.push({ email, status: "attached", password, emailSent, emailError });
           continue;
         }
 
@@ -338,7 +399,12 @@ Deno.serve(async (req) => {
           className: classRoom.name ?? "votre classe",
           appUrl: loginBaseUrl,
         });
-        if (emailOutcome.sent) emailsSent += 1;
+        if (emailOutcome.sent) {
+          emailsSent += 1;
+          await admin.auth.admin.updateUserById(createdUser.user.id, {
+            user_metadata: { role: "student", full_name: fullName, credentials_sent: true },
+          });
+        }
 
         created += 1;
         results.push({

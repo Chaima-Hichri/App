@@ -282,20 +282,19 @@ function ClassDetailContent() {
               {importResult.created} compte(s) créé(s), {importResult.attached} rattaché(s),{" "}
               {importResult.skipped} ignoré(s).
             </p>
-            {importResult.created > 0 && (
+            {importResult.emailsSent > 0 && (
               <p className="mt-0.5 text-xs">
-                {importResult.emailsSent}/{importResult.created} email(s) d&apos;identifiants
-                envoyé(s).
+                {importResult.emailsSent} email(s) d&apos;identifiants envoyé(s).
               </p>
             )}
-            {importResult.results.filter((item) => item.status === "created" && item.password).length > 0 && (
+            {importResult.results.filter((item) => item.password).length > 0 && (
               <div className="mt-2">
                 <p className="text-xs font-semibold">
                   Mots de passe générés (à communiquer aux étudiants) :
                 </p>
                 <ul className="mt-1 max-h-48 space-y-1 overflow-y-auto font-mono text-xs">
                   {importResult.results
-                    .filter((item) => item.status === "created" && item.password)
+                    .filter((item) => item.password)
                     .map((item) => (
                       <li
                         key={item.email}
