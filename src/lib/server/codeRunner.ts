@@ -77,35 +77,101 @@ function formatRunOutput(
     .join("\n");
 }
 
+const PISTON_URL = (process.env.PISTON_URL ?? "https://emkc.org/api/v2/piston").replace(/\/$/, "");
+
+const PISTON_LANGUAGE: Record<CodeLanguage, { language: string; fileName: string }> = {
+  java: { language: "java", fileName: "Main.java" },
+  c: { language: "c", fileName: "main.c" },
+  cpp: { language: "c++", fileName: "main.cpp" },
+  python: { language: "python", fileName: "main.py" },
+  javascript: { language: "javascript", fileName: "main.js" },
+};
+
+async function runSingleWithPiston(
+  language: CodeLanguage,
+  code: string,
+  stdin: string,
+): Promise<SingleRunPayload | null> {
+  const spec = PISTON_LANGUAGE[language];
+  if (!spec) return null;
+  const fileName =
+    language === "java" ? (parseJavaSingleFile(code).relativePath.split("/").pop() || spec.fileName) : spec.fileName;
+  try {
+    const response = await fetch(`${PISTON_URL}/execute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        language: spec.language,
+        version: "*",
+        files: [{ name: fileName, content: code }],
+        stdin,
+        compile_timeout: 10000,
+        run_timeout: 5000,
+      }),
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    const compile = data?.compile ?? {};
+    const run = data?.run ?? {};
+    const compiled = compile.code === 0 || compile.code === null || compile.code === undefined;
+    if (!compiled) {
+      const err = String(compile.stderr || compile.stdout || "Erreur de compilation.").trim();
+      return { ok: false, compiled: false, output: `Erreur de compilation :\n${err}`, mode: "remote" };
+    }
+    const stdout = String(run.stdout ?? "");
+    const stderr = String(run.stderr ?? "");
+    const exitCode = typeof run.code === "number" ? run.code : 0;
+    const parts = [
+      "Exécution en ligne réussie (service Piston).",
+      stdout.trim() ? `\n--- Sortie ---\n${stdout.trim()}` : "",
+      stderr.trim() ? `\n--- Erreur ---\n${stderr.trim()}` : "",
+    ].filter(Boolean);
+    return {
+      ok: exitCode === 0,
+      compiled: true,
+      stdout,
+      stderr,
+      exitCode,
+      output: parts.join("\n"),
+      mode: "remote",
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function runSingleRemoteSandbox(
   language: CodeLanguage,
   code: string,
   stdin: string,
 ): Promise<SingleRunPayload | null> {
   const sandboxUrl = process.env.SANDBOX_URL;
-  if (!sandboxUrl) return null;
-  try {
-    const response = await fetch(`${sandboxUrl.replace(/\/$/, "")}/compile`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(process.env.SANDBOX_TOKEN
-          ? { Authorization: `Bearer ${process.env.SANDBOX_TOKEN}` }
-          : {}),
-      },
-      body: JSON.stringify({ language, code, stdin }),
-    });
-    if (!response.ok) return null;
-    const remote = await response.json();
-    return {
-      ok: Boolean(remote.ok),
-      compiled: Boolean(remote.compiled ?? remote.ok),
-      output: String(remote.output ?? ""),
-      mode: "remote",
-    };
-  } catch {
-    return null;
+  if (sandboxUrl) {
+    try {
+      const response = await fetch(`${sandboxUrl.replace(/\/$/, "")}/compile`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(process.env.SANDBOX_TOKEN
+            ? { Authorization: `Bearer ${process.env.SANDBOX_TOKEN}` }
+            : {}),
+        },
+        body: JSON.stringify({ language, code, stdin }),
+      });
+      if (response.ok) {
+        const remote = await response.json();
+        return {
+          ok: Boolean(remote.ok),
+          compiled: Boolean(remote.compiled ?? remote.ok),
+          output: String(remote.output ?? ""),
+          mode: "remote",
+        };
+      }
+    } catch {
+      // fall through to Piston
+    }
   }
+  return runSingleWithPiston(language, code, stdin);
 }
 
 export async function runSingleFileCode(
@@ -586,28 +652,105 @@ export async function runJavaProject(input: {
     if (!jdk) {
       const sandboxUrl = process.env.SANDBOX_URL;
       if (sandboxUrl) {
-        const response = await fetch(`${sandboxUrl.replace(/\/$/, "")}/compile-java`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...(process.env.SANDBOX_TOKEN
-              ? { Authorization: `Bearer ${process.env.SANDBOX_TOKEN}` }
-              : {}),
-          },
-          body: JSON.stringify({ mode, mainClass, stdin, files, testCases }),
-        });
-        if (response.ok) {
-          const remote = await response.json();
-          return { status: 200, payload: remote as Record<string, unknown> };
+        try {
+          const response = await fetch(`${sandboxUrl.replace(/\/$/, "")}/compile-java`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(process.env.SANDBOX_TOKEN
+                ? { Authorization: `Bearer ${process.env.SANDBOX_TOKEN}` }
+                : {}),
+            },
+            body: JSON.stringify({ mode, mainClass, stdin, files, testCases }),
+          });
+          if (response.ok) {
+            const remote = await response.json();
+            return { status: 200, payload: remote as Record<string, unknown> };
+          }
+        } catch {
+          // fall through to Piston
         }
       }
+
+      // Fallback en ligne (Piston) : supporte run/compile d'un projet Java sans JDK local.
+      if (mode === "run") {
+        try {
+          const pistonFiles = files.map((f) => ({
+            name: f.path.replace(/^[\\/]+/, ""),
+            content: f.content,
+          }));
+          // Piston needs a clear entrypoint name; ensure main class file is named plainly too.
+          const response = await fetch(`${PISTON_URL}/execute`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              language: "java",
+              version: "*",
+              files: pistonFiles,
+              stdin,
+              compile_timeout: 10000,
+              run_timeout: 5000,
+            }),
+          });
+          if (response.ok) {
+            const data = await response.json();
+            const compile = data?.compile ?? {};
+            const run = data?.run ?? {};
+            const compiledOk = compile.code === 0 || compile.code === null || compile.code === undefined;
+            if (!compiledOk) {
+              const err = String(compile.stderr || compile.stdout || "Erreur de compilation.").trim();
+              return { status: 200, payload: { ok: false, compiled: false, compileOutput: err, stdout: "", stderr: err, output: `Erreur de compilation :\n${err}`, exitCode: 1, durationMs: 0, mode: "remote" } };
+            }
+            const stdout = String(run.stdout ?? "");
+            const stderr = String(run.stderr ?? "");
+            const exitCode = typeof run.code === "number" ? run.code : 0;
+            const combinedOutput = [
+              "Compilation réussie (service en ligne Piston).",
+              stdout ? `\n--- Sortie ---\n${stdout}` : "",
+              stderr ? `\n--- Erreur ---\n${stderr}` : "",
+            ].filter(Boolean).join("\n");
+            return { status: 200, payload: { ok: exitCode === 0, compiled: true, compileOutput: "Compilation réussie (0 erreur).", stdout, stderr, output: combinedOutput, exitCode, durationMs: 0, mode: "remote" } };
+          }
+        } catch {
+          // fall through to error
+        }
+      } else {
+        // grade mode without JDK: attempt a remote compile check via Piston (best-effort).
+        try {
+          const pistonFiles = files.map((f) => ({ name: f.path.split("/").pop() || "Main.java", content: f.content }));
+          const response = await fetch(`${PISTON_URL}/execute`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ language: "java", version: "*", files: pistonFiles, stdin: "", compile_timeout: 10000, run_timeout: 3000 }),
+          });
+          if (response.ok) {
+            const data = await response.json();
+            const compile = data?.compile ?? {};
+            const compiledOk = compile.code === 0 || compile.code === null || compile.code === undefined;
+            const compileOutput = compiledOk ? "Compilation réussie (service en ligne Piston)." : String(compile.stderr || compile.stdout || "Erreur de compilation.").trim();
+            const effectiveTests = testCases.length > 0 ? testCases : [{ id: "compile-check", name: "Compilation du projet", mainClass, expectedOutput: "", matchMode: "compile_only" as const, points: 20 }];
+            const rawMaxScore = effectiveTests.reduce((s, t) => s + Math.max(0, Number(t.points) || 0), 0);
+            const results = effectiveTests.map((t) => {
+              const pointsMax = Math.max(0, Number(t.points) || 0);
+              const passed = compiledOk && (t.matchMode === "compile_only" || !t.expectedOutput);
+              return { testId: t.id, name: t.name, mainClass: t.mainClass, passed, pointsEarned: passed ? pointsMax : 0, pointsMax, actualOutput: compiledOk ? String(data?.run?.stdout ?? "") : "", expectedOutput: t.expectedOutput ?? "", error: compiledOk ? (passed ? undefined : "Évaluation détaillée indisponible sans JDK serveur (mode en ligne).") : "Échec de compilation du projet.", durationMs: 0 };
+            });
+            const rawScore = results.reduce((s, r) => s + r.pointsEarned, 0);
+            const score = rawMaxScore > 0 ? Math.max(0, Math.min(20, Math.round((rawScore / rawMaxScore) * 20 * 100) / 100)) : 0;
+            return { status: 200, payload: { compiled: compiledOk, compileOutput, score, maxScore: 20, rawScore, rawMaxScore, passedCount: results.filter((r) => r.passed).length, totalCount: results.length, results, mode: "remote" } };
+          }
+        } catch {
+          // fall through
+        }
+      }
+
       return {
         status: 200,
         payload: {
           ok: false,
           compiled: false,
           output:
-            "Aucun JDK Java (javac/java) détecté sur le serveur. Installez OpenJDK ou configurez JAVA_HOME / SANDBOX_URL.",
+            "Aucun JDK détecté sur le serveur et le service de compilation en ligne est indisponible. Réessayez plus tard ou contactez l'administrateur (SANDBOX_URL/PISTON_URL).",
           mode: "local",
         },
       };
