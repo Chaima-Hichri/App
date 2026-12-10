@@ -13,6 +13,7 @@ interface ExerciseInput {
   title?: string;
   description?: string;
   starterCode?: string;
+  studentCode?: string;
 }
 
 interface AiGradeRequest {
@@ -86,6 +87,101 @@ function evaluateStructureScore(code: string, language: CodeLanguage): {
   return { score: Math.min(4, score), notes };
 }
 
+function hasTodoMarkers(text: string): boolean {
+  return /(\bTO\s*DO\b|\bTODO\b|\bFIXME\b)/i.test(text);
+}
+
+function evaluateTodoBasedScore(input: {
+  language: CodeLanguage;
+  code: string;
+  starterCode: string;
+  exercises: ExerciseInput[];
+  singleRun: SingleRunPayload | null;
+}): { score: number; maxScore: number; feedback: string } | null {
+  const { language, code, starterCode, exercises, singleRun } = input;
+  if (exercises.length === 0) return null;
+
+  const perTodoPoints = 1.5;
+  const results: Array<{ label: string; passed: boolean; reason: string }> = [];
+
+  for (let i = 0; i < exercises.length; i++) {
+    const ex = exercises[i];
+    const label = ex.title?.trim() || `TODO ${i + 1}`;
+    const exStarter = ex.starterCode ?? "";
+    const exStudent = (ex.studentCode ?? "").trim();
+
+    // If per-exercise student code was provided, evaluate it directly.
+    if (exStudent.length > 0) {
+      const normalizedStudent = stripNonEssential(exStudent);
+      const normalizedStarter = stripNonEssential(exStarter);
+      const unchanged = normalizedStarter.length > 0 && normalizedStudent === normalizedStarter;
+      const stillHasTodo = hasTodoMarkers(exStudent);
+      // Use the compile result only for the active/single exercise context when available;
+      // for per-exercise compilation the caller should pass per-exercise runs. As fallback:
+      // treat "compiled & no TODO marker & changed" as pass when no per-run given.
+      // The route will attach perExerciseRun when possible.
+      const passed = !unchanged && !stillHasTodo;
+      results.push({
+        label,
+        passed,
+        reason: unchanged
+          ? "non modifié (identique au code de départ)"
+          : stillHasTodo
+            ? "marqueur TODO/FIXME encore présent"
+            : "implémenté (TODO retiré / code modifié)",
+      });
+      continue;
+    }
+
+    // Fallback: single combined code. Check if starter's TODO region was addressed by looking
+    // for TODO markers remaining in full code relative to this exercise's starter.
+    const starterHasTodo = hasTodoMarkers(exStarter);
+    const codeHasThisTodo = starterHasTodo && hasTodoMarkers(code);
+    // If no per-exercise code, we can only score globally via singleRun/markers.
+    const normalizedStudent = stripNonEssential(code);
+    const normalizedStarter = stripNonEssential(exStarter);
+    const unchanged = normalizedStarter.length > 0 && normalizedStudent === normalizedStarter;
+    const passed = !unchanged && (!starterHasTodo || !codeHasThisTodo);
+    results.push({
+      label,
+      passed,
+      reason: unchanged
+        ? "non modifié"
+        : starterHasTodo && codeHasThisTodo
+          ? "marqueur TODO encore présent"
+          : "implémenté",
+    });
+  }
+
+  // If we only had combined code (no per-exercise studentCode) and a singleRun exists,
+  // use compilation as the gate for all todos: a TODO counts only if it compiles.
+  const anyPerExerciseCode = exercises.some((e) => (e.studentCode ?? "").trim().length > 0);
+  if (!anyPerExerciseCode && singleRun) {
+    for (const r of results) {
+      if (r.passed && !singleRun.compiled) {
+        r.passed = false;
+        r.reason = "ne compile pas";
+      } else if (r.passed && singleRun.compiled) {
+        r.reason = "compile correctement";
+      }
+    }
+  }
+
+  const passedCount = results.filter((r) => r.passed).length;
+  const total = exercises.length;
+  const maxScore = roundQuarter(total * perTodoPoints);
+  const score = roundQuarter(passedCount * perTodoPoints);
+  const details = results
+    .map((r, i) => `${i + 1}. ${r.label}: ${r.passed ? `✅ ${perTodoPoints}/1.5` : "❌ 0/1.5"} (${r.reason})`)
+    .join(" | ");
+
+  return {
+    score,
+    maxScore,
+    feedback: `Barème TODO: ${perTodoPoints} pt par TODO. Résultat: ${passedCount}/${total} TODO validé(s) = ${score}/${maxScore}. ${details}`,
+  };
+}
+
 function evaluateLocally(input: {
   language: CodeLanguage;
   code: string;
@@ -97,7 +193,7 @@ function evaluateLocally(input: {
   gradeReport: JavaGradeReport | null;
   projectRunOk: boolean | null;
   projectRunOutput: string;
-}): { score: number; feedback: string } {
+}): { score: number; maxScore: number; feedback: string } {
   const {
     language,
     code,
@@ -109,9 +205,23 @@ function evaluateLocally(input: {
     projectRunOutput,
   } = input;
 
+  const todoEval = evaluateTodoBasedScore({ language, code, starterCode, exercises, singleRun });
+  if (todoEval) {
+    // If the student submitted nothing meaningful at all, keep the 0.
+    if (!code.trim()) {
+      return {
+        score: 0,
+        maxScore: todoEval.maxScore,
+        feedback: "Évaluation IA : aucun code soumis (copie vide). Note attribuée : 0 / " + todoEval.maxScore + ".",
+      };
+    }
+    return todoEval;
+  }
+
   if (!code.trim()) {
     return {
       score: 0,
+      maxScore: 20,
       feedback: "Évaluation IA : aucun code soumis (copie vide). Note attribuée : 0 / 20.",
     };
   }
@@ -121,6 +231,7 @@ function evaluateLocally(input: {
   if (normalizedStarter.length > 0 && normalizedStudent === normalizedStarter) {
     return {
       score: 0,
+      maxScore: 20,
       feedback:
         "Évaluation IA : le code soumis est identique au code de départ (aucune implémentation ajoutée). Note attribuée : 0 / 20.",
     };
@@ -135,6 +246,7 @@ function evaluateLocally(input: {
       const score = roundQuarter(effort);
       return {
         score,
+        maxScore: 20,
         feedback: `Évaluation IA (projet Java) : échec de compilation (${gradeReport.compileOutput.split("\n")[0] ?? "erreur syntaxique"}). Effort d'implémentation détecté (+${addedLines} ligne(s)). Note proposée : ${score} / 20 — à vérifier par l'enseignant.`,
       };
     }
@@ -155,6 +267,7 @@ function evaluateLocally(input: {
     const score = roundQuarter(testPortion + Math.max(0, qualityPortion));
     return {
       score,
+      maxScore: 20,
       feedback: `Évaluation IA (projet Java) — Compilation réussie. ${remarks.join(" ")} Note proposée : ${score} / 20.`,
     };
   }
@@ -225,6 +338,7 @@ function evaluateLocally(input: {
 
   return {
     score: total,
+    maxScore: 20,
     feedback: `Évaluation IA (${details}). ${notes.join(" ")}`,
   };
 }
@@ -251,33 +365,36 @@ async function tryExternalLlm(prompt: string): Promise<{
 } | null> {
   const geminiKey = process.env.GEMINI_API_KEY;
   if (geminiKey) {
-    try {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { temperature: 0.2, responseMimeType: "application/json" },
-          }),
-        },
-      );
-      if (response.ok) {
-        const data = await response.json();
-        const text = String(data?.candidates?.[0]?.content?.parts?.[0]?.text ?? "");
-        const parsed = extractJsonObject(text);
-        const numeric = Number(parsed?.score);
-        if (Number.isFinite(numeric)) {
-          return {
-            score: roundQuarter(numeric),
-            feedback: String(parsed?.feedback ?? "Note attribuée par Gemini.").trim(),
-            source: "gemini",
-          };
+    const models = [process.env.GEMINI_MODEL, "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"].filter(Boolean) as string[];
+    for (const model of models) {
+      try {
+        const response = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: { temperature: 0.2, responseMimeType: "application/json" },
+            }),
+          },
+        );
+        if (response.ok) {
+          const data = await response.json();
+          const text = String(data?.candidates?.[0]?.content?.parts?.[0]?.text ?? "");
+          const parsed = extractJsonObject(text);
+          const numeric = Number(parsed?.score);
+          if (Number.isFinite(numeric)) {
+            return {
+              score: roundQuarter(numeric),
+              feedback: String(parsed?.feedback ?? "Note attribuée par Gemini.").trim(),
+              source: "gemini",
+            };
+          }
         }
+      } catch {
+        // try next model
       }
-    } catch {
-      // Fall back to OpenAI or local evaluator
     }
   }
 
@@ -368,24 +485,110 @@ export async function POST(req: Request) {
     }
 
     const starterCode = exercises.map((e) => e.starterCode ?? "").join("\n\n");
+
+    // Per-TODO compilation: if exercises have per-exercise studentCode, compile each.
+    let perTodoRuns: Array<{ label: string; compiled: boolean; output: string }> | null = null;
+    const hasPerExerciseCode = exercises.some((e) => (e.studentCode ?? "").trim().length > 0);
+    if (hasPerExerciseCode && projectFiles.length === 0 && !gradeReport) {
+      perTodoRuns = [];
+      for (let i = 0; i < exercises.length; i++) {
+        const ex = exercises[i];
+        const exCode = (ex.studentCode ?? "").trim();
+        const label = ex.title?.trim() || `TODO ${i + 1}`;
+        if (!exCode) {
+          perTodoRuns.push({ label, compiled: false, output: "Code vide." });
+          continue;
+        }
+        const run = await runSingleFileCode(language, exCode);
+        perTodoRuns.push({
+          label,
+          compiled: run.payload.compiled && run.payload.ok !== false ? run.payload.compiled : run.payload.compiled,
+          output: run.payload.output ?? "",
+        });
+      }
+    }
+
+    const todoMax = exercises.length > 0 ? roundQuarter(exercises.length * 1.5) : 20;
     const executionSummary = gradeReport
       ? `Compilation Java: ${gradeReport.compiled ? "OK" : "Échec"} (${gradeReport.compileOutput}). Tests: ${gradeReport.passedCount}/${gradeReport.totalCount}, score tests: ${gradeReport.score}/20.`
-      : singleRun
-        ? `Compilation: ${singleRun.compiled ? "OK" : "Échec"}, Exécution: ${singleRun.ok ? "OK" : "Échec"}. Sortie:\n${singleRun.output.slice(0, 2000)}`
-        : `Compilation/Exécution Java: ${projectRunOk ? "OK" : "Échec"}.\n${projectRunOutput.slice(0, 2000)}`;
+      : perTodoRuns
+        ? `Résultats compilation par TODO:\n${perTodoRuns.map((r, i) => `${i + 1}. ${r.label}: ${r.compiled ? "COMPILE OK" : "ECHEC COMPILATION"} — ${r.output.slice(0, 300)}`).join("\n")}`
+        : singleRun
+          ? `Compilation: ${singleRun.compiled ? "OK" : "Échec"}, Exécution: ${singleRun.ok ? "OK" : "Échec"}. Sortie:\n${singleRun.output.slice(0, 2000)}`
+          : `Compilation/Exécution Java: ${projectRunOk ? "OK" : "Échec"}.\n${projectRunOutput.slice(0, 2000)}`;
 
     const prompt = [
       `Évaluation : ${assignmentTitle} (${language})`,
       assignmentDescription ? `Consignes : ${assignmentDescription}` : "",
       exercises.length > 0
-        ? `Exercices :\n${exercises.map((e, i) => `${i + 1}. ${e.title ?? ""}: ${e.description ?? ""}`).join("\n")}`
+        ? `Exercices/TODOs (barème: 1.5 point par TODO, total ${todoMax}) :\n${exercises.map((e, i) => `${i + 1}. ${e.title ?? ""}: ${e.description ?? ""}`).join("\n")}`
         : "",
       `Résultat réel du compilateur / tests :\n${executionSummary}`,
       `Code soumis par l'étudiant (tronqué à 12000 caractères) :\n${code.slice(0, 12_000)}`,
-      `Attribue une note juste sur 20 (format JSON strict: {"score": number, "feedback": string}) qui sera ensuite vérifiée par l'enseignant.`,
+      exercises.length > 0
+        ? `Règle de notation STRICTE: chaque TODO vaut 1.5 point. Un TODO obtient 1.5 UNIQUEMENT s'il compile correctement (et est implémenté). Sinon 0. Note finale = somme des points (max ${todoMax}). Réponds en JSON strict: {"score": number, "feedback": string}.`
+        : `Attribue une note juste sur 20 (format JSON strict: {"score": number, "feedback": string}) qui sera ensuite vérifiée par l'enseignant.`,
     ]
       .filter(Boolean)
       .join("\n\n");
+
+    // For TODO-based grading with per-exercise runs, compute deterministically (no LLM drift).
+    if (perTodoRuns && hasPerExerciseCode) {
+      const perTodoPoints = 1.5;
+      const results = exercises.map((ex, i) => {
+        const label = ex.title?.trim() || `TODO ${i + 1}`;
+        const exStudent = (ex.studentCode ?? "").trim();
+        const exStarter = ex.starterCode ?? "";
+        const unchanged = stripNonEssential(exStudent) === stripNonEssential(exStarter) && stripNonEssential(exStarter).length > 0;
+        const stillHasTodo = hasTodoMarkers(exStudent);
+        const compiled = perTodoRuns?.[i]?.compiled ?? false;
+        const passed = exStudent.length > 0 && !unchanged && !stillHasTodo && compiled;
+        let reason = "non implémenté";
+        if (exStudent.length === 0) reason = "code vide";
+        else if (unchanged) reason = "non modifié";
+        else if (stillHasTodo) reason = "TODO encore présent";
+        else if (!compiled) reason = "ne compile pas";
+        else reason = "compile correctement";
+        return { label, passed, reason, compiled, output: perTodoRuns?.[i]?.output ?? "" };
+      });
+      const passedCount = results.filter((r) => r.passed).length;
+      const score = roundQuarter(passedCount * perTodoPoints);
+      const maxScore = roundQuarter(exercises.length * perTodoPoints);
+      const details = results
+        .map((r, i) => `${i + 1}. ${r.label}: ${r.passed ? "✅ 1.5/1.5" : "❌ 0/1.5"} (${r.reason})`)
+        .join(" | ");
+      return NextResponse.json({
+        score,
+        maxScore,
+        feedback: `Barème TODO: 1.5 pt par TODO (compilation requise). Résultat: ${passedCount}/${exercises.length} TODO validé(s) = ${score}/${maxScore}. ${details}`,
+        source: "local-analyzer",
+        gradeReport,
+        perTodoResults: results,
+      });
+    }
+
+    // If exercises exist but no per-exercise code (single editor), use deterministic TODO scoring based on singleRun
+    if (exercises.length > 0 && !gradeReport && projectFiles.length === 0) {
+      const local = evaluateLocally({
+        language,
+        code,
+        starterCode,
+        assignmentTitle,
+        assignmentDescription,
+        exercises,
+        singleRun,
+        gradeReport,
+        projectRunOk,
+        projectRunOutput,
+      });
+      return NextResponse.json({
+        score: local.score,
+        maxScore: local.maxScore,
+        feedback: local.feedback,
+        source: "local-analyzer",
+        gradeReport,
+      });
+    }
 
     const external = code.trim() ? await tryExternalLlm(prompt) : null;
     if (external) {
@@ -413,7 +616,7 @@ export async function POST(req: Request) {
 
     return NextResponse.json({
       score: local.score,
-      maxScore: 20,
+      maxScore: local.maxScore,
       feedback: local.feedback,
       source: "local-analyzer",
       gradeReport,

@@ -69,7 +69,7 @@ import {
 function ExamContent() {
   const params = useParams<{ assignmentId: string }>();
   const router = useRouter();
-  const { profile } = useAuth();
+  const { profile, user } = useAuth();
   const assignmentId = params.assignmentId;
 
   const [assignment, setAssignment] = useState<Assignment | null>(null);
@@ -83,9 +83,12 @@ function ExamContent() {
   const [codeByExercise, setCodeByExercise] = useState<Record<string, string>>({});
   const [projectFiles, setProjectFiles] = useState<ProjectFile[]>([]);
   const [activeFilePath, setActiveFilePath] = useState<string>("");
+  const [mcqIndex, setMcqIndex] = useState(0);
   const [selectedMainClass, setSelectedMainClass] = useState<string>("");
   const [output, setOutput] = useState<string>("");
   const [compiling, setCompiling] = useState(false);
+  const [todoResults, setTodoResults] = useState<Record<string, { compiled: boolean; output: string; score: number }>>({});
+  const [compilingTodoId, setCompilingTodoId] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
   const [cheatedTerminated, setCheatedTerminated] = useState(false);
   const [alreadyOutcome, setAlreadyOutcome] = useState<StudentAssignmentOutcome | null>(null);
@@ -273,15 +276,27 @@ function ExamContent() {
                 : "not_requested",
           }));
 
-        const initialCodes: Record<string, string> = {};
-        for (const exercise of loadedExercises) initialCodes[exercise.id] = exercise.starterCode;
-        if (!isProject && outcome.activeSubmission?.code && loadedExercises[0]) {
-          initialCodes[loadedExercises[0].id] = outcome.activeSubmission.code;
+        const parseMcqStarter = (starter: string) => { try { const v = JSON.parse(starter); return v?.__kind === "mcq" ? v : null; } catch { return null; } };
+        const mcqsLoaded = loadedExercises.filter((e) => parseMcqStarter(e.starterCode));
+        const doShuffleQ = mcqsLoaded.some((e) => Boolean(parseMcqStarter(e.starterCode)?.shuffleQuestions));
+        let orderedLoaded = loadedExercises;
+        if (doShuffleQ && mcqsLoaded.length > 1) {
+          const seedFromStr = (s: string) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; };
+          const seeded = <T,>(arr: T[], seed: number) => { const a = [...arr]; let x = seed || 1; const rnd = () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return ((x >>> 0) / 4294967296); }; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+          const shuffled = seeded(mcqsLoaded, seedFromStr(`${resolvedStudent}|${assignmentId}|questions`));
+          let mi = 0;
+          orderedLoaded = loadedExercises.map((e) => (parseMcqStarter(e.starterCode) ? shuffled[mi++] : e));
         }
-        const firstExercise = loadedExercises[0]?.id ?? loadedProjectFiles[0]?.path ?? "";
+        const initialCodes: Record<string, string> = {};
+        for (const exercise of orderedLoaded) initialCodes[exercise.id] = parseMcqStarter(exercise.starterCode) ? "" : exercise.starterCode;
+        if (!isProject && outcome.activeSubmission?.code && orderedLoaded[0]) {
+          const first = orderedLoaded[0];
+          if (!parseMcqStarter(first.starterCode)) initialCodes[first.id] = outcome.activeSubmission.code;
+        }
+        const firstExercise = orderedLoaded[0]?.id ?? loadedProjectFiles[0]?.path ?? "";
         const initialCodePayload = isProject
           ? concatenateProjectCode(loadedProjectFiles)
-          : loadedExercises[0]?.starterCode ?? "";
+          : (orderedLoaded[0] && !parseMcqStarter(orderedLoaded[0].starterCode) ? orderedLoaded[0].starterCode : "");
 
         const createdSubmission = outcome.activeSubmission
           ? { id: outcome.activeSubmission.id }
@@ -295,7 +310,7 @@ function ExamContent() {
         if (cancelled) return;
         setAssignment(loadedAssignment);
         setSettings(loadedSettings);
-        setExercises(loadedExercises);
+        setExercises(orderedLoaded);
         setCodeByExercise(initialCodes);
         setProjectFiles(loadedProjectFiles);
         if (isProject) {
@@ -395,13 +410,46 @@ function ExamContent() {
     return () => document.removeEventListener("fullscreenchange", handler);
   }, [session, submitted, cheatedTerminated, alreadyOutcome, recordEvent]);
 
+  type McqPayload = { __kind: "mcq"; question: string; options: string[]; correctIndex: number; explanation?: string; shuffleQuestions?: boolean; shuffleOptions?: boolean };
+  const parseMcq = (starter: string): McqPayload | null => {
+    try {
+      const v = JSON.parse(starter);
+      if (v && v.__kind === "mcq" && Array.isArray(v.options)) {
+        return { __kind: "mcq", question: String(v.question ?? ""), options: v.options.map(String), correctIndex: Number(v.correctIndex) || 0, explanation: v.explanation ? String(v.explanation) : "", shuffleQuestions: Boolean(v.shuffleQuestions), shuffleOptions: Boolean(v.shuffleOptions) };
+      }
+    } catch { /* not mcq */ }
+    return null;
+  };
+
+  const seedFrom = (s: string) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; };
+  const seededShuffle = <T,>(arr: T[], seed: number) => { const a = [...arr]; let x = seed || 1; const rnd = () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return ((x >>> 0) / 4294967296); }; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
   const isJavaProject = projectFiles.length > 0;
   const mainClasses = useMemo(() => detectMainClasses(projectFiles), [projectFiles]);
   const activeProjectFile = useMemo(
     () => projectFiles.find((file) => file.path === activeFilePath) ?? projectFiles[0] ?? null,
     [projectFiles, activeFilePath],
   );
-  const activeExercise = exercises.find((exercise) => exercise.id === activeExerciseId);
+  const orderedExercises = useMemo(() => {
+    const mcqs = exercises.filter((e) => parseMcq(e.starterCode));
+    const doShuffleQ = mcqs.some((e) => parseMcq(e.starterCode)?.shuffleQuestions);
+    if (!doShuffleQ || mcqs.length < 2) return exercises;
+    const shuffledMcqs = seededShuffle(mcqs, seedFrom(`${user?.id ?? "anon"}|${assignmentId}|questions`));
+    let mi = 0;
+    return exercises.map((e) => (parseMcq(e.starterCode) ? shuffledMcqs[mi++] : e));
+  }, [exercises, user?.id, assignmentId]);
+
+  const activeExercise = orderedExercises.find((exercise) => exercise.id === activeExerciseId) ?? exercises.find((exercise) => exercise.id === activeExerciseId);
+  const activeMcq = useMemo(() => {
+    if (!activeExercise) return null;
+    const base = parseMcq(activeExercise.starterCode);
+    if (!base) return null;
+    const seedBase = seedFrom(`${user?.id ?? "anon"}|${assignmentId}|${activeExercise.id}`);
+    const optionOrder = base.shuffleOptions ? seededShuffle(base.options.map((_, i) => i), seedBase) : base.options.map((_, i) => i);
+    const options = optionOrder.map((i) => base.options[i]);
+    const correctIndex = optionOrder.indexOf(base.correctIndex); // displayed index (for UI only)
+    return { ...base, options, correctIndex, optionOrder };
+  }, [activeExercise, user?.id, assignmentId]);
   const activeCode = isJavaProject
     ? activeProjectFile?.content ?? ""
     : codeByExercise[activeExerciseId] ?? "";
@@ -507,6 +555,52 @@ function ExamContent() {
     );
   };
 
+  const compileExercise = async (exerciseId: string) => {
+    if (!assignment || isJavaProject) return;
+    const ex = exercises.find((e) => e.id === exerciseId);
+    const code = codeByExercise[exerciseId] ?? "";
+    setActiveExerciseId(exerciseId);
+    setActiveExercise(exerciseId);
+    if (!code.trim()) {
+      const msg = "Le code est vide.";
+      setTodoResults((prev) => ({
+        ...prev,
+        [exerciseId]: { compiled: false, output: msg, score: 0 },
+      }));
+      setOutput(msg);
+      return;
+    }
+    setCompilingTodoId(exerciseId);
+    const result = await compileCode(assignment.language, code);
+    const starter = ex?.starterCode ?? "";
+    const norm = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "").replace(/#[^\n]*/g, "").replace(/\s+/g, "");
+    const unchanged = norm(code) === norm(starter) && norm(starter).length > 0;
+    const hasTodo = /(\bTO\s*DO\b|\bTODO\b|\bFIXME\b)/i.test(code);
+    const passed = result.compiled && !unchanged && !hasTodo;
+    const score = passed ? 1.5 : 0;
+    const reason = !result.compiled
+      ? "Ne compile pas (0/1.5)"
+      : unchanged
+        ? "Code non modifié (0/1.5)"
+        : hasTodo
+          ? "TODO encore présent (0/1.5)"
+          : "Compile correctement (1.5/1.5)";
+    const fullOutput = `[${ex?.title ?? "TODO"}] ${reason}\n\n${result.output}`;
+    setTodoResults((prev) => ({
+      ...prev,
+      [exerciseId]: { compiled: result.compiled, output: fullOutput, score },
+    }));
+    setOutput(fullOutput);
+    setCompilingTodoId(null);
+    trackCompile();
+    recordEvent(
+      "compilation",
+      result.ok ? "info" : "warning",
+      `Compilation TODO "${ex?.title ?? exerciseId}" — ${result.mode}.`,
+      { exercise: ex?.title, ok: result.ok, todoScore: score },
+    );
+  };
+
   const handleSubmit = () => {
     if (!session || !assignment || cheatTriggeredRef.current || submittingRef.current) return;
     setShowSubmitModal(true);
@@ -521,20 +615,63 @@ function ExamContent() {
       const code = isJavaProject
         ? concatenateProjectCode(projectFiles)
         : codeByExercise[activeExerciseId] ?? "";
-      const aiGrade = await gradeSubmissionWithAi({
-        assignmentTitle: assignment.title,
-        assignmentDescription: assignment.description,
-        language: assignment.language,
-        exercises: exercises.map((ex) => ({
-          title: ex.title,
-          description: ex.description,
-          starterCode: ex.starterCode,
-        })),
-        code,
-        projectFiles: isJavaProject ? projectFiles : undefined,
-        testCases: isJavaProject ? assignment.test_cases ?? [] : undefined,
-        mainClass: isJavaProject ? selectedMainClass : undefined,
-      });
+
+      // Score QCM côté client
+      const mcqExercises = orderedExercises.filter((ex) => parseMcq(ex.starterCode));
+      const codeExercises = orderedExercises.filter((ex) => !parseMcq(ex.starterCode));
+      const mcqMax = mcqExercises.reduce((s, ex) => s + (ex.points || 0), 0);
+      const mcqEarned = mcqExercises.reduce((s, ex) => {
+        const mcq = parseMcq(ex.starterCode);
+        if (!mcq) return s;
+        const answer = codeByExercise[ex.id];
+        return s + (answer === String(mcq.correctIndex) ? (ex.points || 0) : 0);
+      }, 0);
+
+      let aiGrade: { score: number; maxScore: number; feedback: string; gradeReport?: any; aiGradeScore?: number | null } = {
+        score: 0, maxScore: 20, feedback: "",
+      };
+
+      if (isJavaProject || codeExercises.length > 0) {
+        const graded = await gradeSubmissionWithAi({
+          assignmentTitle: assignment.title,
+          assignmentDescription: assignment.description,
+          language: assignment.language,
+          exercises: (isJavaProject ? exercises : codeExercises).map((ex) => ({
+            title: ex.title,
+            description: ex.description,
+            starterCode: ex.starterCode,
+            studentCode: isJavaProject ? undefined : (codeByExercise[ex.id] ?? ""),
+          })),
+          code,
+          projectFiles: isJavaProject ? projectFiles : undefined,
+          testCases: isJavaProject ? assignment.test_cases ?? [] : undefined,
+          mainClass: isJavaProject ? selectedMainClass : undefined,
+        });
+        aiGrade = graded;
+      }
+
+      // Combine MCQ + code
+      let finalScore = aiGrade.score;
+      let finalMax = aiGrade.maxScore ?? 20;
+      let feedback = aiGrade.feedback || "";
+      if (mcqExercises.length > 0 && !isJavaProject) {
+        if (codeExercises.length === 0) {
+          finalScore = mcqEarned;
+          finalMax = mcqMax || 20;
+          const detail = mcqExercises.map((ex, i) => {
+            const mcq = parseMcq(ex.starterCode)!;
+            const ok = (codeByExercise[ex.id] ?? "") === String(mcq.correctIndex);
+            return `QCM ${i + 1}: ${ok ? "correct" : "incorrect"} (${ok ? ex.points : 0}/${ex.points})`;
+          }).join(" · ");
+          feedback = `QCM corrigé automatiquement. ${mcqEarned}/${finalMax}. ${detail}`;
+        } else {
+          const codeMax = Math.max(0, 20 - mcqMax);
+          const codeScaled = Math.round(((aiGrade.score / (aiGrade.maxScore || 20)) * codeMax) * 100) / 100;
+          finalScore = Math.round((mcqEarned + codeScaled) * 100) / 100;
+          finalMax = 20;
+          feedback = `QCM: ${mcqEarned}/${mcqMax}. Code: ${codeScaled}/${codeMax}. ${aiGrade.feedback || ""}`.trim();
+        }
+      }
 
       const filesMap = isJavaProject
         ? Object.fromEntries(projectFiles.map((file) => [file.path, file.content]))
@@ -549,10 +686,10 @@ function ExamContent() {
         await updateSubmissionCode(submissionId, code, {
           files: filesMap,
           gradeReport: aiGrade.gradeReport,
-          gradeScore: aiGrade.score,
-          gradeMax: 20,
-          aiGradeScore: aiGrade.score,
-          aiGradeFeedback: aiGrade.feedback,
+          gradeScore: finalScore,
+          gradeMax: finalMax,
+          aiGradeScore: finalScore,
+          aiGradeFeedback: feedback,
           aiGradedAt: new Date().toISOString(),
           teacherGradeStatus: "pending",
           status: "submitted",
@@ -763,25 +900,60 @@ function ExamContent() {
 
       <div className="grid gap-5 xl:grid-cols-[1fr_360px]">
         <div className="space-y-4">
-          {!isJavaProject && (
-            <div className="flex flex-wrap gap-2">
-              {exercises.map((exercise, index) => (
-                <button
-                  key={exercise.id}
-                  type="button"
-                  onClick={() => switchExercise(exercise.id)}
-                  className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
-                    exercise.id === activeExerciseId
-                      ? "border-esprit-red/60 bg-esprit-red/15 text-[#18181b]"
-                      : "border-[#e4e4e7] bg-white text-[#6b7280] hover:border-[#d4d4d8]"
-                  }`}
-                >
-                  <span className="font-semibold">Exercice {index + 1}</span>
-                  <span className="ml-2 opacity-70">{exercise.points} pts</span>
-                </button>
-              ))}
+          {!isJavaProject && exercises.length > 0 && (() => {
+            const rawMcqs = exercises.filter((e) => parseMcq(e.starterCode));
+            const mcqCount = rawMcqs.length;
+            const codeCount = exercises.length - mcqCount;
+            // Si on est sur un QCM, on ne montre pas la liste globale (navigation via Suivant/Précédent uniquement)
+            if (activeMcq) {
+              return (
+                <div className="card p-3">
+                  <p className="text-xs font-semibold text-[#3f3f46]">
+                    QCM — répondez puis cliquez sur « Suivant ». {codeCount > 0 ? `(${codeCount} exercice(s) code après)` : ""}
+                  </p>
+                </div>
+              );
+            }
+            return (
+            <div className="card p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-[#3f3f46]">
+                  {codeCount > 0 ? "Barème code: 1,5 pt par exercice compilé" : "QCM"}{mcqCount > 0 ? ` · ${mcqCount} QCM` : ""}
+                </p>
+                {codeCount > 0 && (
+                <p className="text-xs text-[#6b7280]">
+                  Score code:{" "}
+                  <span className="font-semibold text-[#18181b]">
+                    {exercises.filter((e)=>!parseMcq(e.starterCode)).reduce((sum, ex) => sum + (todoResults[ex.id]?.score ?? 0), 0).toFixed(1)}
+                    {" / "}
+                    {(codeCount * 1.5).toFixed(1)}
+                  </span>
+                </p>
+                )}
+              </div>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                {exercises.filter((e)=>!parseMcq(e.starterCode)).map((exercise, index) => {
+                  const res = todoResults[exercise.id];
+                  const active = exercise.id === activeExerciseId;
+                  return (
+                    <div key={exercise.id} className={`rounded-lg border p-2.5 transition ${active ? "border-esprit-red/60 bg-esprit-red/5" : "border-[#e4e4e7] bg-white"}`}>
+                      <div className="flex items-start justify-between gap-2">
+                        <button type="button" onClick={() => switchExercise(exercise.id)} className="min-w-0 text-left">
+                          <p className="truncate text-xs font-semibold text-[#18181b]">Exercice {index + 1} — {exercise.title || `Exercice ${index + 1}`}</p>
+                          <p className="mt-0.5 text-[11px] text-[#6b7280]">{res ? (res.score > 0 ? "Validé (compile)" : "Non validé") : "Non testé"} · {exercise.points || 1.5} pt(s)</p>
+                        </button>
+                        <button type="button" className="btn btn-secondary shrink-0 px-2 py-1 text-[11px]" onClick={() => void compileExercise(exercise.id)} disabled={compilingTodoId === exercise.id || submitting} title="Compiler et exécuter ce code">
+                          {compilingTodoId === exercise.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />} Run
+                        </button>
+                      </div>
+                      {res && (<p className={`mt-1.5 text-[11px] ${res.score > 0 ? "text-emerald-700" : "text-amber-700"}`}>{res.score > 0 ? "✅ 1.5/1.5" : "❌ 0/1.5"} {res.compiled ? "compilé" : "erreur compilation"}</p>)}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
-          )}
+            );
+          })()}
 
           <div className="card overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e4e7] px-4 py-3">
@@ -821,6 +993,7 @@ function ExamContent() {
                     ))}
                   </select>
                 )}
+                {!activeMcq && (
                 <button
                   type="button"
                   className="btn btn-secondary w-full sm:w-auto"
@@ -834,9 +1007,58 @@ function ExamContent() {
                   )}
                   Compiler &amp; Exécuter
                 </button>
+                )}
               </div>
             </div>
 
+            {activeMcq ? (() => {
+              const rawMcqs = orderedExercises.filter((e) => parseMcq(e.starterCode));
+              const doShuffleQ = rawMcqs.some((e) => parseMcq(e.starterCode)?.shuffleQuestions);
+              const mcqList = doShuffleQ ? seededShuffle(rawMcqs, seedFrom(`${user?.id ?? "anon"}|${assignmentId}|questions`)) : rawMcqs;
+              const pos = Math.max(0, mcqList.findIndex((e) => e.id === activeExerciseId));
+              const go = (nextPos: number) => {
+                const target = mcqList[nextPos];
+                if (target) { switchExercise(target.id); setMcqIndex(nextPos); }
+              };
+              return (
+              <div className="p-5 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-[#6b7280]">QCM {pos + 1} / {mcqList.length}</p>
+                  <p className="text-xs text-[#6b7280]">{activeExercise?.points ?? 0} pt(s)</p>
+                </div>
+                <p className="text-sm font-medium text-[#18181b] whitespace-pre-wrap">{activeMcq.question}</p>
+                <div className="space-y-2">
+                  {activeMcq.options.map((opt, oi) => {
+                    const originalIndex = activeMcq.optionOrder ? activeMcq.optionOrder[oi] : oi;
+                    const selected = (codeByExercise[activeExerciseId] ?? "") === String(originalIndex);
+                    return (
+                      <label key={oi} className={`flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 text-sm transition ${selected ? "border-esprit-red bg-esprit-red/5 text-[#18181b]" : "border-[#e4e4e7] bg-white hover:bg-[#fafafa]"}`}>
+                        <input
+                          type="radio"
+                          name={`mcq-${activeExerciseId}`}
+                          checked={selected}
+                          onChange={() => {
+                            const originalIndex = activeMcq.optionOrder ? activeMcq.optionOrder[oi] : oi;
+                            setCodeByExercise((prev) => ({ ...prev, [activeExerciseId]: String(originalIndex) }));
+                            recordEvent("code_version", "info", `Réponse QCM sélectionnée (${activeExercise?.title ?? ""}).`, { exercise: activeExercise?.title, option: originalIndex });
+                          }}
+                        />
+                        <span>{opt}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center justify-between gap-3 pt-2">
+                  <span className="text-xs text-[#6b7280]">{(codeByExercise[activeExerciseId] ?? "") !== "" ? "Réponse enregistrée" : "Choisissez une réponse"}</span>
+                  {pos < mcqList.length - 1 ? (
+                    <button type="button" className="btn btn-primary" onClick={() => go(pos + 1)}>Suivant</button>
+                  ) : (
+                    <span className="text-xs font-semibold text-emerald-700">Dernier QCM</span>
+                  )}
+                </div>
+              </div>
+              );
+            })() : (
             <div className={isJavaProject ? "grid lg:grid-cols-[230px_1fr]" : ""}>
               {isJavaProject && (
                 <aside className="border-b border-[#e4e4e7] bg-[#fafafa] p-2.5 lg:border-b-0 lg:border-r">
@@ -884,7 +1106,9 @@ function ExamContent() {
                 />
               </div>
             </div>
+            )}
 
+            {!activeMcq && (
             <div className="border-t border-[#e4e4e7] bg-[#f7f7f8] px-4 py-3">
               <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#6b7280]">
                 <Code2 className="h-3.5 w-3.5" />
@@ -897,6 +1121,7 @@ function ExamContent() {
                     : "Aucune compilation lancée.")}
               </pre>
             </div>
+            )}
           </div>
         </div>
 

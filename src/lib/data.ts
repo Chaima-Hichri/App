@@ -684,13 +684,14 @@ export interface AiGradeResult {
   feedback: string;
   source: "gemini" | "openai" | "local-analyzer";
   gradeReport: JavaGradeReport | null;
+  perTodoResults?: Array<{ label: string; passed: boolean; reason: string; compiled: boolean; output: string }>;
 }
 
 export async function gradeSubmissionWithAi(input: {
   assignmentTitle: string;
   assignmentDescription?: string;
   language: CodeLanguage;
-  exercises?: Array<{ title?: string; description?: string; starterCode?: string }>;
+  exercises?: Array<{ title?: string; description?: string; starterCode?: string; studentCode?: string }>;
   code: string;
   projectFiles?: ProjectFile[];
   testCases?: JavaTestCase[];
@@ -704,13 +705,18 @@ export async function gradeSubmissionWithAi(input: {
       body: JSON.stringify(input),
     });
     const data = await response.json();
-    const score = normalizeScoreOutOfTwenty(Number(data?.score ?? 0), 20) ?? 0;
+    const maxScore = Number(data?.maxScore ?? 20) || 20;
+    const rawScore = Number(data?.score ?? 0);
+    const score = maxScore === 20
+      ? (normalizeScoreOutOfTwenty(rawScore, 20) ?? 0)
+      : Math.max(0, Math.min(maxScore, Math.round(rawScore * 100) / 100));
     return {
       score,
-      maxScore: 20,
+      maxScore,
       feedback: String(data?.feedback ?? "Évaluation IA enregistrée."),
       source: (data?.source as AiGradeResult["source"]) ?? "local-analyzer",
       gradeReport: (data?.gradeReport as JavaGradeReport | null) ?? input.existingGradeReport ?? null,
+      perTodoResults: Array.isArray(data?.perTodoResults) ? data.perTodoResults : undefined,
     };
   } catch {
     return {
@@ -748,6 +754,7 @@ export async function analyzeSubmissionRemote(
 
 export interface CompileResult {
   ok: boolean;
+  compiled: boolean;
   output: string;
   mode: "remote" | "local";
 }
@@ -840,6 +847,7 @@ export async function compileCode(
       if (data && typeof data.ok === "boolean") {
         return {
           ok: Boolean(data.ok),
+          compiled: Boolean(data.compiled ?? data.ok),
           output: String(data.output ?? ""),
           mode: data.mode === "remote" ? "remote" : "local",
         };
@@ -857,7 +865,7 @@ export async function compileCode(
       });
       if (error) throw error;
       if (data && typeof data.ok === "boolean") {
-        return { ok: data.ok, output: String(data.output ?? ""), mode: "remote" };
+        return { ok: data.ok, compiled: Boolean((data as { compiled?: boolean }).compiled ?? data.ok), output: String(data.output ?? ""), mode: "remote" };
       }
     } catch {
       // fall through to the local syntax check
@@ -868,6 +876,7 @@ export async function compileCode(
     const result = checkJavaScriptSyntax(code);
     return {
       ok: result.ok,
+      compiled: result.ok,
       output: result.ok
         ? "Vérification syntaxique JavaScript réussie (mode local)."
         : `Erreur de syntaxe : ${result.message}`,
@@ -878,6 +887,7 @@ export async function compileCode(
   const result = checkBalancedDelimiters(code);
   return {
     ok: result.ok,
+    compiled: result.ok,
     output: result.ok
       ? "Délimiteurs équilibrés (vérification locale). L'exécution réelle nécessite le service de compilation."
       : `Erreur : ${result.message}`,

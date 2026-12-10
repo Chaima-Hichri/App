@@ -13,6 +13,7 @@ import {
   Menu,
   School,
   ShieldCheck,
+  WandSparkles,
   X,
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
@@ -59,6 +60,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         label: "Projets & Tests",
         icon: FolderCode,
         active: pathname.startsWith("/teacher/assignments"),
+      },
+      {
+        href: "/teacher/exam-builder",
+        label: "Générateur IA",
+        icon: WandSparkles,
+        active: pathname.startsWith("/teacher/exam-builder"),
       },
       {
         href: "/teacher/grades",

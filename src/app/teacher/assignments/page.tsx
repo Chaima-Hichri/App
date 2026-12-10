@@ -116,6 +116,54 @@ function AssignmentsContent() {
   const [singleCompileTesting, setSingleCompileTesting] = useState(false);
   const [singleCompilePreview, setSingleCompilePreview] = useState<CompileResult | null>(null);
 
+  // AI decomposition
+  const [examStatement, setExamStatement] = useState("");
+  const [examCorrection, setExamCorrection] = useState("");
+  const [decomposing, setDecomposing] = useState(false);
+  const [decomposeError, setDecomposeError] = useState<string | null>(null);
+  const [correctionNotes, setCorrectionNotes] = useState<string | null>(null);
+  const [suggestedExercises, setSuggestedExercises] = useState<Array<{title:string;description:string;starterCode:string;points:number}>>([]);
+  const [statementPdfName, setStatementPdfName] = useState<string | null>(null);
+  const [correctionPdfName, setCorrectionPdfName] = useState<string | null>(null);
+  const [parsingPdf, setParsingPdf] = useState<"statement" | "correction" | null>(null);
+
+  function sanitizeFileName(name: string, fallback: string): string {
+    const base = (name || fallback)
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-zA-Z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 40) || fallback;
+    return base;
+  }
+  function buildProjectFilesFromExercises(
+    exercises: Array<{ title: string; description: string; starterCode: string; points: number }>,
+    lang: CodeLanguage,
+  ): ProjectFile[] {
+    const ext = lang === "python" ? "py" : lang === "c" ? "c" : lang === "cpp" ? "cpp" : lang === "javascript" ? "js" : "java";
+    const used = new Set<string>();
+    return exercises.map((ex, i) => {
+      const raw = sanitizeFileName(ex.title || `Exercice_${i + 1}`, `Exercice_${i + 1}`);
+      let name = raw;
+      let n = 2;
+      while (used.has(name.toLowerCase())) { name = `${raw}_${n++}`; }
+      used.add(name.toLowerCase());
+      let content = ex.starterCode || "";
+      const cleanDesc = ex.description.replace(/\*\//g, "* /").trim();
+      if (lang === "java") {
+        const className = /^[A-Za-z_]/.test(name) ? name : `Exercice${i + 1}`;
+        const header = `/*\n * ${ex.title}\n *\n * ${cleanDesc.split("\n").join("\n * ")}\n */\n`;
+        const body = `public class ${className} {\n\n}\n`;
+        return { path: `${className}.java`, content: header + body, editable: true };
+      }
+      if (lang === "python") {
+        const header = `"""\n${ex.title}\n\n${ex.description.trim()}\n"""\n\n`;
+        return { path: `${name}.${ext}`, content: header, editable: true };
+      }
+      const header = `/*\n * ${ex.title}\n *\n * ${cleanDesc.split("\n").join("\n * ")}\n */\n\n`;
+      return { path: `${name}.${ext}`, content: header, editable: true };
+    });
+  }
+
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [createSuccess, setCreateSuccess] = useState<{
@@ -319,6 +367,110 @@ function AssignmentsContent() {
     }
   };
 
+  const handlePdfUpload = async (
+    event: React.ChangeEvent<HTMLInputElement>,
+    target: "statement" | "correction",
+  ) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setParsingPdf(target);
+    setDecomposeError(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await fetch("/api/parse-pdf", { method: "POST", body: form });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "Lecture du PDF impossible.");
+      const text = String(data?.text ?? "").trim();
+      if (!text) throw new Error("Aucun texte extrait du PDF (PDF scanné ?).");
+      if (target === "statement") {
+        setExamStatement((prev) => (prev.trim() ? `${prev}\n\n${text}` : text));
+        setStatementPdfName(file.name);
+      } else {
+        setExamCorrection((prev) => (prev.trim() ? `${prev}\n\n${text}` : text));
+        setCorrectionPdfName(file.name);
+      }
+    } catch (err) {
+      setDecomposeError(err instanceof Error ? err.message : "Lecture du PDF impossible.");
+    } finally {
+      setParsingPdf(null);
+    }
+  };
+
+  const decomposeExam = async () => {
+    if (!examStatement.trim()) {
+      setDecomposeError("Fournissez l'énoncé de l'examen (PDF ou texte).");
+      return;
+    }
+    setDecomposing(true);
+    setDecomposeError(null);
+    setCorrectionNotes(null);
+    try {
+      const res = await fetch("/api/decompose-exam", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          statement: examStatement,
+          correction: examCorrection,
+          language: mode === "java_zip" ? "java" : language,
+          mode,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "Décomposition impossible.");
+      if (data.title && !title.trim()) setTitle(String(data.title));
+      if (data.description && !description.trim()) setDescription(String(data.description));
+      const exercises = Array.isArray(data.exercises) ? data.exercises : [];
+      setSuggestedExercises(exercises.map((e: any) => ({
+        title: String(e.title ?? ""),
+        description: String(e.description ?? ""),
+        starterCode: String(e.starterCode ?? ""),
+        points: Math.max(0, Number(e.points) || 0),
+      })));
+      // For single mode, also prefill the first exercise fields
+      if (mode === "single" && exercises[0]) {
+        setExerciseTitle(String(exercises[0].title ?? ""));
+        setExerciseDescription(String(exercises[0].description ?? ""));
+        setStarterCode(String(exercises[0].starterCode ?? ""));
+        setPoints(String(exercises[0].points ?? "20"));
+      }
+      // For java mode, merge suggested tests
+      if (mode === "java_zip" && Array.isArray(data.tests) && data.tests.length > 0) {
+        const mapped = data.tests.map((t: any, i: number) => ({
+          id: `ai-test-${Date.now()}-${i}`,
+          name: String(t.name ?? `Test ${i + 1}`),
+          mainClass: String(t.mainClass ?? (mainClasses[0]?.mainClass ?? "")),
+          expectedOutput: String(t.expectedOutput ?? ""),
+          matchMode: (t.matchMode ?? "contains") as JavaMatchMode,
+          stdin: String(t.stdin ?? ""),
+          points: Math.max(0, Number(t.points) || 1),
+          forbidTodo: Boolean(t.forbidTodo ?? true),
+        }));
+        setTestCases((prev) => (prev.length === 0 ? mapped : prev));
+      }
+
+      // Génère un projet à compléter (fichiers) à partir des exercices proposés
+      if (exercises.length > 0) {
+        const files = buildProjectFilesFromExercises(exercises, (mode === "java_zip" ? "java" : language) as CodeLanguage);
+        if (files.length > 0) {
+          setProjectFiles(files);
+          setActiveFilePath(files[0].path);
+          const mains = files
+            .filter((f) => f.path.endsWith(".java"))
+            .map((f) => f.path.replace(/\.java$/, "").replace(/\//g, "."));
+          setSelectedMainClass((prev) => prev || mains[0] || "");
+          if (mode === "single") setMode("java_zip");
+        }
+      }
+      setCorrectionNotes(String(data.correctionNotes ?? "") || null);
+    } catch (err) {
+      setDecomposeError(err instanceof Error ? err.message : "Décomposition impossible.");
+    } finally {
+      setDecomposing(false);
+    }
+  };
+
   const saveAssignment = async (targetClassId: string | null) => {
     setCreateError(null);
     setCreateSuccess(null);
@@ -372,14 +524,26 @@ function AssignmentsContent() {
           ),
         );
       } else {
-        await createExercise({
-          assignmentId: assignment.id,
-          title: exerciseTitle.trim() || title.trim(),
-          description: exerciseDescription.trim() || description.trim(),
-          starterCode,
-          points: Number(points) > 0 ? Number(points) : 20,
-          position: 0,
-        });
+        const toCreate = suggestedExercises.length > 0
+          ? suggestedExercises
+          : [{
+              title: exerciseTitle.trim() || title.trim(),
+              description: exerciseDescription.trim() || description.trim(),
+              starterCode,
+              points: Number(points) > 0 ? Number(points) : 20,
+            }];
+        await Promise.all(
+          toCreate.map((ex, idx) =>
+            createExercise({
+              assignmentId: assignment.id,
+              title: ex.title || `Exercice ${idx + 1}`,
+              description: ex.description || "",
+              starterCode: ex.starterCode || "",
+              points: ex.points > 0 ? ex.points : 0,
+              position: idx,
+            }),
+          ),
+        );
       }
 
       setCreateSuccess({
@@ -398,6 +562,12 @@ function AssignmentsContent() {
       setExerciseTitle("");
       setExerciseDescription("");
       setStarterCode("");
+      setSuggestedExercises([]);
+      setExamStatement("");
+      setExamCorrection("");
+      setCorrectionNotes(null);
+      setStatementPdfName(null);
+      setCorrectionPdfName(null);
       await load();
     } catch (error) {
       setCreateError(error instanceof Error ? error.message : "Création impossible.");
@@ -642,6 +812,87 @@ function AssignmentsContent() {
             )}
           </div>
 
+          <div className="space-y-3 rounded-xl border border-[#e4e4e7] bg-white p-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#3f3f46]">
+                  <Sparkles className="h-4 w-4 text-esprit-red" />
+                  Décomposer un examen (IA)
+                </p>
+                <p className="mt-0.5 text-xs text-[#6b7280]">
+                  Collez l'énoncé (et la correction si disponible). L'IA propose les exercices, le code de départ (TODO) et des tests de correction.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void decomposeExam()}
+                disabled={decomposing || !examStatement.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-esprit-red px-3 py-2 text-xs font-semibold text-white hover:bg-esprit-red/90 disabled:opacity-60"
+              >
+                {decomposing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                Décomposer
+              </button>
+            </div>
+            <div className="grid gap-3 md:grid-cols-2">
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="label mb-0">Énoncé de l'examen (PDF ou texte)</label>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#e4e4e7] px-2.5 py-1 text-[11px] font-semibold text-[#3f3f46] hover:border-esprit-red/60 hover:text-esprit-red">
+                    {parsingPdf === "statement" ? <Loader2 className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />}
+                    {statementPdfName ? `PDF: ${statementPdfName}` : "Importer PDF"}
+                    <input type="file" accept="application/pdf,.pdf" className="hidden" onChange={(e) => void handlePdfUpload(e, "statement")} />
+                  </label>
+                </div>
+                <textarea
+                  className="input min-h-[140px] text-xs"
+                  placeholder="Collez ici l'énoncé complet de l'examen, ou importez un PDF…"
+                  value={examStatement}
+                  onChange={(e) => setExamStatement(e.target.value)}
+                />
+              </div>
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="label mb-0">Correction / solution (PDF ou texte, référence)</label>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#e4e4e7] px-2.5 py-1 text-[11px] font-semibold text-[#3f3f46] hover:border-esprit-red/60 hover:text-esprit-red">
+                    {parsingPdf === "correction" ? <Loader2 className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />}
+                    {correctionPdfName ? `PDF: ${correctionPdfName}` : "Importer PDF"}
+                    <input type="file" accept="application/pdf,.pdf" className="hidden" onChange={(e) => void handlePdfUpload(e, "correction")} />
+                  </label>
+                </div>
+                <textarea
+                  className="input min-h-[140px] text-xs"
+                  placeholder="Collez la correction (code/réponses attendues) ou importez un PDF — non montré aux étudiants…"
+                  value={examCorrection}
+                  onChange={(e) => setExamCorrection(e.target.value)}
+                />
+              </div>
+            </div>
+            {decomposeError && <p className="text-xs text-red-700">{decomposeError}</p>}
+            {correctionNotes && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
+                <p className="font-semibold">Points clés de correction (référence)</p>
+                <p className="mt-1 whitespace-pre-wrap">{correctionNotes}</p>
+              </div>
+            )}
+            {suggestedExercises.length > 0 && (
+              <div className="rounded-lg border border-[#e4e4e7] bg-[#fafafa] p-3">
+                <p className="text-xs font-semibold text-[#3f3f46]">
+                  {suggestedExercises.length} exercice(s) proposés (seront créés à l'enregistrement) — total {suggestedExercises.reduce((s, e) => s + (e.points || 0), 0)} pts
+                </p>
+                <ul className="mt-2 space-y-1.5">
+                  {suggestedExercises.map((ex, i) => (
+                    <li key={i} className="text-xs text-[#52525b]">
+                      <span className="font-semibold">{ex.title || `Exercice ${i + 1}`}</span>
+                      <span className="text-[#6b7280]"> · {ex.points} pt(s)</span>
+                      {ex.description ? <span className="text-[#6b7280]"> — {ex.description.slice(0, 120)}{ex.description.length > 120 ? "…" : ""}</span> : null}
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-2 text-[11px] text-[#6b7280]">Le 1er exercice pré-remplit le formulaire ci-dessous; vous pouvez ajuster avant d'enregistrer.</p>
+              </div>
+            )}
+          </div>
+
           {mode === "java_zip" ? (
             <div className="space-y-4 rounded-xl border border-[#e4e4e7] bg-[#f7f7f8] p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -786,6 +1037,8 @@ function AssignmentsContent() {
                         <p className="mt-0.5 text-xs text-[#6b7280]">
                           Définissez les classes <code>main</code>, sorties attendues ou tests Java
                           qui seront notés automatiquement à la soumission (note finale sur 20).
+                          Pour les exercices TODO (mode simple), le barème est automatique : 1,5 pt par TODO
+                          compilé, note = somme des TODO / (1,5 × nb TODO).
                         </p>
                       </div>
                       <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">

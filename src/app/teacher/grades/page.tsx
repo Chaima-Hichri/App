@@ -438,7 +438,7 @@ function TeacherGradesContent() {
                             <span>
                               Note IA :{" "}
                               <strong className="font-mono">
-                                {row.aiGradeScore !== null ? `${row.aiGradeScore} / 20` : "—"}
+                                {row.aiGradeScore !== null ? `${row.aiGradeScore} / ${row.gradeMax}` : "—"}
                               </strong>
                             </span>
                             {row.submissionId && (
@@ -570,7 +570,7 @@ function TeacherGradesContent() {
                             </td>
                             <td className="px-4 py-3">
                               <span className="font-mono text-xs font-semibold text-[#18181b]">
-                                {row.aiGradeScore !== null ? `${row.aiGradeScore} / 20` : "—"}
+                                {row.aiGradeScore !== null ? `${row.aiGradeScore} / ${row.gradeMax}` : "—"}
                               </span>
                               {row.totalTests !== null && row.passedTests !== null && (
                                 <p className="text-[10px] text-[#6b7280]">
